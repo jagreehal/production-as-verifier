@@ -1,0 +1,143 @@
+diff --color -ruN a/rust/Cargo.toml b/rust/Cargo.toml
+--- a/rust/Cargo.toml	2026-12-01 12:12:13
++++ b/rust/Cargo.toml	2026-12-01 12:12:09
+@@ -1,6 +1,6 @@
+ [package]
+ name = "messages-api-rust"
+-version = "0.1.0"
++version = "0.4.0"
+ edition = "2024"
+ publish = false
+ 
+@@ -8,6 +8,7 @@
+ autotel = { version = "0.4", features = ["axum"] }
+ anyhow = "1"
+ axum = "0.8"
+-serde_json = "1"
++serde = "1"
++serde_json = { version = "1", features = ["preserve_order"] }
+ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+ tracing = "0.1"
+diff --color -ruN a/rust/src/lib.rs b/rust/src/lib.rs
+--- a/rust/src/lib.rs	2026-12-01 12:12:13
++++ b/rust/src/lib.rs	2026-12-01 12:12:09
+@@ -8,14 +8,13 @@
+ /// Checkpoints in order: (step, pieces). Python produces the same shape.
+ pub type Checkpoints = Vec<(String, Vec<String>)>;
+ 
+-const DEFAULT_CONTEXT: u64 = 200_000;
+-
+ pub fn validate(req: &Value) -> String {
+-    let model = req["model"].as_str().unwrap_or_default();
+-    if !["claude-big", "claude-small"].contains(&model) {
+-        return "error:unknown_model".into();
+-    }
+-    if req["context_tokens"].as_u64().unwrap_or(0) > DEFAULT_CONTEXT {
++    let limit = match req["model"].as_str() {
++        Some("claude-big") => 1_000_000,
++        Some("claude-small") => 200_000,
++        _ => return "error:unknown_model".into(),
++    };
++    if req["context_tokens"].as_u64().unwrap_or(0) > limit {
+         return "error:context_too_long".into();
+     }
+     "ok".into()
+@@ -31,7 +30,7 @@
+ 
+ /// Pieces: system, tools, messages.
+ pub fn build_prompt(req: &Value) -> Vec<String> {
+-    let system = req["system"].as_str().unwrap_or_default().trim().to_owned();
++    let system = req["system"].as_str().unwrap_or_default().to_owned();
+     let tools = to_json(req.get("tools").unwrap_or(&json!([])));
+     let messages = req["messages"]
+         .as_array()
+@@ -57,12 +56,44 @@
+ 
+ pub fn usage(prompt: &[String], output: &str, req: &Value) -> String {
+     let input: usize = prompt.iter().map(String::len).sum();
+-    let _cached = req.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
+-    to_json(&json!({"input_tokens": input / 4, "output_tokens": output.len() / 4}))
++    let cached = req.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
++    to_json(&json!({"input_tokens": input / 4, "output_tokens": output.len() / 4, "cache_read_input_tokens": cached}))
+ }
+ 
++/// Serialize the way Python's `json.dumps` does by default.
+ fn to_json(value: &Value) -> String {
+-    serde_json::to_string(value).expect("a Value always serializes")
++    let mut out = Vec::new();
++    let mut ser = serde_json::Serializer::with_formatter(&mut out, PythonFormatter);
++    serde::Serialize::serialize(value, &mut ser).expect("a Value always serializes");
++    String::from_utf8(out).expect("serde_json writes UTF-8")
++}
++
++/// `json.dumps` defaults: `", "` and `": "` separators, and `ensure_ascii`.
++struct PythonFormatter;
++
++impl serde_json::ser::Formatter for PythonFormatter {
++    fn begin_array_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
++        if first { Ok(()) } else { w.write_all(b", ") }
++    }
++    fn begin_object_key<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
++        if first { Ok(()) } else { w.write_all(b", ") }
++    }
++    fn begin_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
++        w.write_all(b": ")
++    }
++    /// `ensure_ascii`: anything past `~` becomes `\uXXXX`, as UTF-16 surrogate pairs.
++    fn write_string_fragment<W: ?Sized + std::io::Write>(&mut self, w: &mut W, fragment: &str) -> std::io::Result<()> {
++        for c in fragment.chars() {
++            if c <= '~' {
++                w.write_all(c.encode_utf8(&mut [0; 4]).as_bytes())?;
++            } else {
++                for unit in c.encode_utf16(&mut [0; 2]) {
++                    write!(w, "\\u{unit:04x}")?;
++                }
++            }
++        }
++        Ok(())
++    }
+ }
+ 
+ /// Run the whole path. A rejected request stops after `validate`, as in Python.
+diff --color -ruN a/rust/tests/parity.rs b/rust/tests/parity.rs
+--- a/rust/tests/parity.rs	1970-01-01 01:00:00
++++ b/rust/tests/parity.rs	2026-12-01 12:12:09
+@@ -0,0 +1,38 @@
++//! Memory loop: each fix leaves a test that fails if Rust drifts from Python again.
++//! The expected strings are what Python's `messages.py` produces for the same input.
++
++use messages_api_rust::{build_prompt, parse_output, resolve, usage, validate};
++use serde_json::json;
++
++#[test]
++fn settings_use_python_separators() {
++    assert_eq!(resolve(&json!({})), r#"{"max_tokens": 4096, "thinking": false}"#);
++}
++
++#[test]
++fn big_model_allows_a_million_tokens() {
++    assert_eq!(validate(&json!({"model": "claude-big", "context_tokens": 450_000})), "ok");
++    assert_eq!(validate(&json!({"model": "claude-small", "context_tokens": 450_000})), "error:context_too_long");
++}
++
++#[test]
++fn system_prompt_keeps_trailing_newlines() {
++    assert_eq!(build_prompt(&json!({"system": "Answer briefly.\n\n"}))[0], "Answer briefly.\n\n");
++}
++
++#[test]
++fn tools_keep_key_order_and_escape_like_python() {
++    let req: serde_json::Value = serde_json::from_str(r#"{"tools": [{"name": "react", "description": "a 👍"}]}"#).unwrap();
++    assert_eq!(build_prompt(&req)[1], r#"[{"name": "react", "description": "a \ud83d\udc4d"}]"#);
++}
++
++#[test]
++fn output_escapes_like_python() {
++    assert_eq!(parse_output(&json!({"text": "é"})), r#"[{"type": "text", "text": "\u00e9"}]"#);
++}
++
++#[test]
++fn usage_reports_cache_reads() {
++    let u = usage(&["abcd".into()], "abcdabcd", &json!({"cache_read_tokens": 2048}));
++    assert_eq!(u, r#"{"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 2048}"#);
++}

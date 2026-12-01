@@ -1,0 +1,20 @@
+name: AutoRatchet
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  ratchet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jagreehal/autoratchet@v0.7.0
+        with:
+          path: rust/src python
+          override-approval: review

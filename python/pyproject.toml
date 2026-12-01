@@ -1,0 +1,8 @@
+[project]
+name = "messages-api-python"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["autotel>=0.9.1"]
+
+[tool.uv]
+package = false

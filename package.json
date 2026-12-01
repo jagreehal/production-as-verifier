@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "devDependencies": {
+    "autoratchet": "^0.7.0"
+  }
+}
